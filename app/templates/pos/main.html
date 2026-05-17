@@ -1,0 +1,260 @@
+{% extends "base.html" %}
+{% block title %}POS - Scout & Guide Shop{% endblock %}
+{% block extra_css %}<link rel="stylesheet" href="{{ url_for('static', filename='css/pos.css') }}">{% endblock %}
+{% block body_class %}pos-main{% endblock %}
+{% block content %}
+<div class="pos-layout">
+    <div class="pos-products">
+        <div class="pos-header">
+            <div class="pos-search"><input type="text" id="product-search" class="search-input" placeholder="Search products or scan barcode..."></div>
+            <div class="pos-categories" id="category-tabs"><button class="category-tab active" data-category="">All</button></div>
+        </div>
+        <div class="products-grid" id="products-grid"><div class="loading">Loading products...</div></div>
+    </div>
+    <div class="pos-cart">
+        <div class="cart-header"><h2>Current Sale</h2><div class="cart-user"><span id="user-name">{{ session.get('pos_user_name', 'Unknown') }}</span><a href="{{ url_for('pos_logout') }}" class="logout-btn">Logout</a></div></div>
+        <div class="cart-items" id="cart-items"><div class="cart-empty">No items in cart</div></div>
+        <div class="cart-totals"><div class="total-row"><span>Subtotal</span><span id="subtotal">£0.00</span></div><div class="total-row total-main"><span>Total</span><span id="total">£0.00</span></div></div>
+        <div class="cart-actions"><button class="btn btn-ghost btn-lg" onclick="clearCart()">Clear</button><button class="btn btn-primary btn-lg" onclick="showPayment()" id="pay-btn" disabled>Pay</button></div>
+    </div>
+</div>
+
+<div class="modal" id="payment-modal">
+    <div class="modal-backdrop" onclick="closePayment()"></div>
+    <div class="modal-content payment-modal">
+        <div class="modal-header"><h3>Payment</h3><button class="modal-close" onclick="closePayment()">&times;</button></div>
+        <div class="modal-body">
+            <div class="payment-total"><span>Total Due</span><span id="payment-total">£0.00</span></div>
+            <div class="payment-methods"><button class="payment-method active" data-method="cash" onclick="selectPayment('cash')"><span class="method-icon">💵</span><span>Cash</span></button><button class="payment-method" data-method="card" onclick="selectPayment('card')"><span class="method-icon">💳</span><span>Card</span></button></div>
+            <div id="cash-section" class="payment-section"><label class="form-label">Cash Tendered</label><input type="number" step="0.01" class="form-input cash-input" id="cash-tendered" placeholder="0.00"><div class="quick-cash" id="quick-cash"></div><div class="change-display" id="change-display">Change: <span id="change-amount">£0.00</span></div></div>
+            <div id="card-section" class="payment-section" style="display:none"><p class="text-muted">Process card payment on terminal, then confirm below.</p></div>
+        </div>
+        <div class="modal-footer"><button class="btn btn-ghost" onclick="closePayment()">Cancel</button><button class="btn btn-primary btn-lg" onclick="completeSale()">Complete Sale</button></div>
+    </div>
+</div>
+
+<div class="modal" id="complete-modal"><div class="modal-backdrop"></div><div class="modal-content complete-modal"><div class="complete-icon">✓</div><h2>Sale Complete</h2><p id="complete-message">Change: £0.00</p><button class="btn btn-primary btn-lg" onclick="newSale()">New Sale</button></div></div>
+
+<script>
+let products = [], categories = [], cart = [], selectedCategory = '', paymentMethod = 'cash';
+
+async function loadProducts() {
+    try { const r = await fetch('/api/v1/products'); const d = await r.json(); products = d.products || []; renderProducts(); } catch(e) { console.error(e); }
+}
+
+async function loadCategories() {
+    try { const r = await fetch('/api/v1/categories'); const d = await r.json(); categories = d.categories || []; renderCategories(); } catch(e) { console.error(e); }
+}
+
+function renderCategories() {
+    document.getElementById('category-tabs').innerHTML = '<button class="category-tab active" data-category="" onclick="filterCategory(\'\')">All</button>' + categories.map(c => `<button class="category-tab" data-category="${c.id}" onclick="filterCategory(${c.id})">${c.name}</button>`).join('');
+}
+
+function filterCategory(id) {
+    selectedCategory = id;
+    document.querySelectorAll('.category-tab').forEach(t => t.classList.toggle('active', t.dataset.category == id));
+    renderProducts();
+}
+
+function renderProducts() {
+    const grid = document.getElementById('products-grid');
+    const search = document.getElementById('product-search').value.toLowerCase();
+    let filtered = products;
+    if (selectedCategory) filtered = filtered.filter(p => p.category_id == selectedCategory);
+    if (search) filtered = filtered.filter(p => (p.name||'').toLowerCase().includes(search) || (p.sku||'').toLowerCase().includes(search) || (p.barcode||'').includes(search));
+    if (!filtered.length) { grid.innerHTML = '<div class="no-products">No products found</div>'; return; }
+    grid.innerHTML = filtered.map(p => `<div class="product-card" onclick="addToCart(${p.id})"><div class="product-name">${p.name}</div><div class="product-price">£${(p.price||0).toFixed(2)}</div><div class="product-stock">${Object.values(p.stock||{}).reduce((a,b)=>a+b,0)} in stock</div></div>`).join('');
+}
+
+function addToCart(id) {
+    const p = products.find(x => x.id === id);
+    if (!p) return;
+    const existing = cart.find(i => i.product_id === id);
+    if (existing) { existing.quantity++; existing.line_total = existing.quantity * existing.unit_price; }
+    else { cart.push({ product_id: p.id, name: p.name, sku: p.sku, quantity: 1, unit_price: p.price, line_total: p.price }); }
+    renderCart();
+}
+
+function updateQty(id, delta) {
+    const item = cart.find(i => i.product_id === id);
+    if (!item) return;
+    item.quantity += delta;
+    if (item.quantity <= 0) cart = cart.filter(i => i.product_id !== id);
+    else item.line_total = item.quantity * item.unit_price;
+    renderCart();
+}
+
+function removeFromCart(id) { cart = cart.filter(i => i.product_id !== id); renderCart(); }
+
+function renderCart() {
+    const container = document.getElementById('cart-items');
+    if (!cart.length) { container.innerHTML = '<div class="cart-empty">No items in cart</div>'; document.getElementById('subtotal').textContent = '£0.00'; document.getElementById('total').textContent = '£0.00'; document.getElementById('pay-btn').disabled = true; return; }
+    container.innerHTML = cart.map(i => `<div class="cart-item"><div class="item-info"><div class="item-name">${i.name}</div><div class="item-price">£${(i.unit_price||0).toFixed(2)} each</div></div><div class="item-qty"><button class="qty-btn" onclick="updateQty(${i.product_id},-1)">-</button><span class="qty-value">${i.quantity}</span><button class="qty-btn" onclick="updateQty(${i.product_id},1)">+</button></div><div class="item-total">£${(i.line_total||0).toFixed(2)}</div><button class="item-remove" onclick="removeFromCart(${i.product_id})">&times;</button></div>`).join('');
+    const subtotal = cart.reduce((s,i) => s + (i.line_total||0), 0);
+    document.getElementById('subtotal').textContent = '£' + subtotal.toFixed(2);
+    document.getElementById('total').textContent = '£' + subtotal.toFixed(2);
+    document.getElementById('pay-btn').disabled = false;
+}
+
+function clearCart() { if (!cart.length || confirm('Clear all items?')) { cart = []; renderCart(); } }
+
+function showPayment() {
+    if (!cart.length) return;
+    const total = cart.reduce((s,i) => s + (i.line_total||0), 0);
+    document.getElementById('payment-total').textContent = '£' + total.toFixed(2);
+    const qc = document.getElementById('quick-cash');
+    const amounts = [5,10,20,50].filter(a => a >= total);
+    amounts.unshift(Math.ceil(total));
+    qc.innerHTML = [...new Set(amounts)].slice(0,4).map(a => `<button class="quick-cash-btn" onclick="setCash(${a})">£${a}</button>`).join('');
+    document.getElementById('cash-tendered').value = '';
+    document.getElementById('change-amount').textContent = '£0.00';
+    selectPayment('cash');
+    document.getElementById('payment-modal').classList.add('show');
+}
+
+function closePayment() { document.getElementById('payment-modal').classList.remove('show'); }
+
+function selectPayment(m) {
+    paymentMethod = m;
+    document.querySelectorAll('.payment-method').forEach(b => b.classList.toggle('active', b.dataset.method === m));
+    document.getElementById('cash-section').style.display = m === 'cash' ? 'block' : 'none';
+    document.getElementById('card-section').style.display = m === 'card' ? 'block' : 'none';
+}
+
+function setCash(a) { document.getElementById('cash-tendered').value = a.toFixed(2); calcChange(); }
+
+function calcChange() {
+    const total = cart.reduce((s,i) => s + (i.line_total||0), 0);
+    const tendered = parseFloat(document.getElementById('cash-tendered').value) || 0;
+    document.getElementById('change-amount').textContent = '£' + Math.max(0, tendered - total).toFixed(2);
+}
+
+document.getElementById('cash-tendered').addEventListener('input', calcChange);
+
+async function completeSale() {
+    const total = cart.reduce((s,i) => s + (i.line_total||0), 0);
+    const cash = parseFloat(document.getElementById('cash-tendered').value) || 0;
+    if (paymentMethod === 'cash' && cash < total) { alert('Insufficient cash'); return; }
+    const data = {
+        items: cart.map(i => ({ product_id: i.product_id, quantity: i.quantity })),
+        payment_method: paymentMethod,
+        cash_amount: paymentMethod === 'cash' ? cash : 0,
+        card_amount: paymentMethod === 'card' ? total : 0,
+        section: 'scouts'
+    };
+    try {
+        const r = await fetch('/api/v1/pos/sale', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(data) });
+        const d = await r.json();
+        if (d.success) {
+            closePayment();
+            document.getElementById('complete-message').textContent = paymentMethod === 'cash' ? `Change: £${(d.change||0).toFixed(2)}` : 'Card payment complete';
+            document.getElementById('complete-modal').classList.add('show');
+        } else { alert('Sale failed: ' + (d.error || 'Unknown error')); }
+    } catch(e) { alert('Sale failed: ' + e.message); }
+}
+
+function newSale() { document.getElementById('complete-modal').classList.remove('show'); cart = []; renderCart(); loadProducts(); }
+
+document.getElementById('product-search').addEventListener('input', renderProducts);
+
+// ============================================================================
+// BARCODE SCANNER SUPPORT
+// Works with USB scanners in "keyboard wedge" mode (most common)
+// Scanners send characters rapidly followed by Enter key
+// Also supports SKU lookup (in case labels print SKU as barcode)
+// ============================================================================
+
+let barcodeBuffer = '', barcodeTimeout, lastKeyTime = 0;
+
+function processBarcode(code) {
+    code = code.trim();
+    if (code.length < 3) return false;
+    
+    console.log('Processing barcode/SKU:', code);
+    
+    // Search by barcode field first
+    let p = products.find(x => x.barcode === code);
+    
+    // If not found, try exact SKU match
+    if (!p) p = products.find(x => x.sku === code);
+    
+    // Also try case-insensitive SKU match
+    if (!p) p = products.find(x => (x.sku || '').toUpperCase() === code.toUpperCase());
+    
+    // Try partial barcode match (some scanners add/remove leading zeros)
+    if (!p) p = products.find(x => x.barcode && (x.barcode.endsWith(code) || code.endsWith(x.barcode)));
+    
+    if (p) {
+        console.log('Found product:', p.name);
+        addToCart(p.id);
+        // Clear search box if it has the scanned code
+        const searchBox = document.getElementById('product-search');
+        if (searchBox.value.includes(code)) {
+            searchBox.value = '';
+            renderProducts();
+        }
+        return true;
+    }
+    
+    console.log('Product not found for:', code);
+    return false;
+}
+
+document.addEventListener('keydown', function(e) {
+    const now = Date.now();
+    const timeDiff = now - lastKeyTime;
+    lastKeyTime = now;
+    
+    // If Enter key - process the buffer
+    if (e.key === 'Enter') {
+        if (barcodeBuffer.length >= 3) {
+            e.preventDefault();
+            e.stopPropagation();
+            if (processBarcode(barcodeBuffer)) {
+                // Clear the search box if scanner typed into it
+                const searchBox = document.getElementById('product-search');
+                if (document.activeElement === searchBox) {
+                    searchBox.value = '';
+                    searchBox.blur();
+                    renderProducts();
+                }
+            }
+        }
+        barcodeBuffer = '';
+        clearTimeout(barcodeTimeout);
+        return;
+    }
+    
+    // Build buffer for printable characters
+    if (e.key.length === 1) {
+        // Reset buffer if too much time passed (indicates human typing, not scanner)
+        if (timeDiff > 150 && barcodeBuffer.length > 0) {
+            barcodeBuffer = '';
+        }
+        barcodeBuffer += e.key;
+        
+        // Auto-process after brief pause (backup in case Enter doesn't come)
+        clearTimeout(barcodeTimeout);
+        barcodeTimeout = setTimeout(() => {
+            if (barcodeBuffer.length >= 5) {
+                processBarcode(barcodeBuffer);
+            }
+            barcodeBuffer = '';
+        }, 150);
+    }
+});
+
+// Handle paste (some scanners/software paste instead of typing)
+document.addEventListener('paste', function(e) {
+    const text = (e.clipboardData || window.clipboardData).getData('text');
+    if (text && text.length >= 3 && text.length <= 50) {
+        if (processBarcode(text.trim())) {
+            e.preventDefault();
+        }
+    }
+});
+
+loadCategories();
+loadProducts();
+</script>
+{% endblock %}

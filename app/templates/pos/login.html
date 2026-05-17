@@ -1,0 +1,52 @@
+{% extends "base.html" %}
+{% block title %}POS Login - Scout & Guide Shop{% endblock %}
+{% block extra_css %}<link rel="stylesheet" href="{{ url_for('static', filename='css/pos.css') }}">{% endblock %}
+{% block body_class %}pos-login{% endblock %}
+{% block content %}
+<div class="login-container">
+    <div class="login-card">
+        <div class="login-header"><div class="login-logo">⚜️</div><h1>Scout & Guide Shop</h1><p>Point of Sale</p></div>
+        <form id="pin-form" class="pin-form">
+            <p class="pin-instruction">Enter your PIN to continue</p>
+            <div class="pin-display"><span class="pin-dot"></span><span class="pin-dot"></span><span class="pin-dot"></span><span class="pin-dot"></span></div>
+            <div class="pin-error" id="pin-error"></div>
+            <div class="pin-pad">
+                <button type="button" class="pin-key" onclick="addDigit('1')">1</button>
+                <button type="button" class="pin-key" onclick="addDigit('2')">2</button>
+                <button type="button" class="pin-key" onclick="addDigit('3')">3</button>
+                <button type="button" class="pin-key" onclick="addDigit('4')">4</button>
+                <button type="button" class="pin-key" onclick="addDigit('5')">5</button>
+                <button type="button" class="pin-key" onclick="addDigit('6')">6</button>
+                <button type="button" class="pin-key" onclick="addDigit('7')">7</button>
+                <button type="button" class="pin-key" onclick="addDigit('8')">8</button>
+                <button type="button" class="pin-key" onclick="addDigit('9')">9</button>
+                <button type="button" class="pin-key pin-key-clear" onclick="clearPin()">C</button>
+                <button type="button" class="pin-key" onclick="addDigit('0')">0</button>
+                <button type="button" class="pin-key pin-key-back" onclick="backspace()">←</button>
+            </div>
+        </form>
+        <div class="login-footer"><p>For admin access, use the <a href="{{ url_for('admin_login') }}" class="link">Admin Portal</a></p></div>
+    </div>
+</div>
+<script>
+let pin = '';
+function updateDisplay() { document.querySelectorAll('.pin-dot').forEach((d,i) => d.classList.toggle('filled', i < pin.length)); }
+function addDigit(d) { if (pin.length >= 4) return; pin += d; updateDisplay(); if (pin.length === 4) submitPin(); }
+function clearPin() { pin = ''; updateDisplay(); document.getElementById('pin-error').textContent = ''; }
+function backspace() { pin = pin.slice(0,-1); updateDisplay(); }
+async function submitPin() {
+    const err = document.getElementById('pin-error');
+    try {
+        const r = await fetch('/pos/login', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({pin:pin}) });
+        const d = await r.json();
+        if (d.success && d.redirect) { window.location.href = d.redirect; }
+        else { err.textContent = d.error || 'Invalid PIN'; clearPin(); }
+    } catch(e) { err.textContent = 'Login failed'; clearPin(); }
+}
+document.addEventListener('keydown', function(e) {
+    if (e.key >= '0' && e.key <= '9') addDigit(e.key);
+    else if (e.key === 'Backspace') backspace();
+    else if (e.key === 'Escape') clearPin();
+});
+</script>
+{% endblock %}

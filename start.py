@@ -24,7 +24,8 @@ app = Flask(__name__,
 app.config['SECRET_KEY'] = os.environ.get('SECRET_KEY', 'dev-secret-key-change-me')
 app.config['SQLALCHEMY_DATABASE_URI'] = os.environ.get(
     'DATABASE_URL', 
-    'mysql+pymysql://root:password@localhost/scout_guide_shop'
+    # No credentials in here. This repository is public.
+    'mysql+pymysql://root@localhost/scout_guide_shop'
 )
 app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
 
@@ -1084,9 +1085,8 @@ if __name__ == '__main__':
     print("POS:   http://localhost:5000/pos")
     print("Admin: http://localhost:5000/admin")
     print("=" * 50)
-    print("Default logins:")
-    print("  Admin: admin / admin123")
-    print("  POS PIN: 1234 (admin), 5678 (supervisor), 0000 (cashier)")
+    print("Users: admin, supervisor, cashier")
+    print("Run set_passwords.py to set their passwords and PINs.")
     print("=" * 50)
     
     app.run(debug=True, host='0.0.0.0', port=5000)

@@ -12,6 +12,7 @@ from werkzeug.security import generate_password_hash, check_password_hash
 from datetime import datetime
 from decimal import Decimal
 import enum
+import secrets
 
 # ============================================================================
 # APP SETUP
@@ -21,7 +22,18 @@ app = Flask(__name__,
             template_folder='app/templates',
             static_folder='app/static')
 
-app.config['SECRET_KEY'] = os.environ.get('SECRET_KEY', 'dev-secret-key-change-me')
+# No literal default. A baked-in key signs everyone's session cookies with a
+# value printed in a public repo, which means anyone can forge one. Unset gets a
+# random key and a loud warning instead: sessions do not survive a restart,
+# which is annoying enough to get SECRET_KEY set and harmless if it is not.
+_secret = os.environ.get('SECRET_KEY')
+
+if not _secret:
+    _secret = secrets.token_urlsafe(48)
+    print('WARNING: SECRET_KEY is not set. Using a random one, so everybody is '
+          'signed out whenever this restarts. Set SECRET_KEY to fix that.')
+
+app.config['SECRET_KEY'] = _secret
 app.config['SQLALCHEMY_DATABASE_URI'] = os.environ.get(
     'DATABASE_URL', 
     # No credentials in here. This repository is public.
@@ -74,6 +86,18 @@ class User(db.Model):
     is_active = db.Column(db.Boolean, default=True)
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
     last_login = db.Column(db.DateTime, nullable=True)
+
+    # Set on any account created by the seed or the setup script. Until it is
+    # cleared, that account can sign in and do exactly one thing: choose new
+    # credentials. This is what stops a published starting password from still
+    # working on a till six months later.
+    must_change_password = db.Column(db.Boolean, default=True, nullable=False)
+    must_change_pin = db.Column(db.Boolean, default=True, nullable=False)
+
+    # The one account that exists so somebody can always get in when the others
+    # are locked out or forgotten. Its password is set deliberately, from the
+    # environment, so it is never asked to change it.
+    is_break_glass = db.Column(db.Boolean, default=False, nullable=False)
 
     def check_password(self, password):
         return check_password_hash(self.password_hash, password)
@@ -316,6 +340,13 @@ def pos_login():
         users = User.query.filter_by(is_active=True).all()
         for u in users:
             if u.check_pin(pin):
+                if u.must_change_pin:
+                    session['pending_user_id'] = u.id
+                    if request.is_json:
+                        return jsonify({'success': True,
+                                        'redirect': url_for('change_pin')})
+                    return redirect(url_for('change_pin'))
+
                 session['pos_user_id'] = u.id
                 session['pos_user_name'] = u.full_name
                 session['pos_user_role'] = u.role.value if u.role else 'CASHIER'
@@ -359,6 +390,17 @@ def admin_login():
         user = User.query.filter_by(username=username, is_active=True).first()
         if user and user.check_password(password):
             if user.role in [UserRole.ADMIN, UserRole.SUPERVISOR]:
+                # A starting password gets you to the change form and nowhere
+                # else. The session records who they are but is not yet a
+                # signed-in session: admin_user_id stays unset, so every
+                # admin page still bounces them back to the login.
+                if user.must_change_password:
+                    session['pending_user_id'] = user.id
+                    if request.is_json:
+                        return jsonify({'success': True,
+                                        'redirect': url_for('change_password')})
+                    return redirect(url_for('change_password'))
+
                 session['admin_user_id'] = user.id
                 session['admin_user_name'] = user.full_name
                 session['admin_user_role'] = user.role.value if user.role else 'ADMIN'
@@ -373,6 +415,124 @@ def admin_login():
         return render_template('admin/login.html', error='Invalid credentials')
     
     return render_template('admin/login.html')
+
+MIN_PASSWORD_LENGTH = 12
+PIN_LENGTH = 4
+
+
+@app.route('/change-password', methods=['GET', 'POST'])
+def change_password():
+    """
+    Choose a new password. The only page a starting password can reach.
+
+    The account is identified from pending_user_id, which is set by a
+    successful sign-in and nothing else, so this cannot be used to change
+    somebody's password without knowing their current one.
+    """
+    user_id = session.get('pending_user_id')
+
+    if not user_id:
+        return redirect(url_for('admin_login'))
+
+    user = User.query.get(user_id)
+
+    if not user:
+        session.pop('pending_user_id', None)
+        return redirect(url_for('admin_login'))
+
+    if request.method == 'POST':
+        data = request.get_json() if request.is_json else request.form
+        new = data.get('new_password', '')
+        confirm = data.get('confirm_password', '')
+
+        problem = None
+
+        if new != confirm:
+            problem = 'Those two passwords are not the same.'
+        elif len(new) < MIN_PASSWORD_LENGTH:
+            problem = f'Use at least {MIN_PASSWORD_LENGTH} characters.'
+        elif user.check_password(new):
+            # The whole point. The starting password must stop working.
+            problem = 'That is the password you signed in with. Choose a different one.'
+
+        if problem:
+            if request.is_json:
+                return jsonify({'success': False, 'error': problem}), 400
+            return render_template('admin/change_password.html', error=problem)
+
+        user.password_hash = generate_password_hash(new)
+        user.must_change_password = False
+        db.session.commit()
+
+        session.pop('pending_user_id', None)
+        session['admin_user_id'] = user.id
+        session['admin_user_name'] = user.full_name
+        session['admin_user_role'] = user.role.value if user.role else 'ADMIN'
+
+        if request.is_json:
+            return jsonify({'success': True, 'redirect': url_for('admin_index')})
+        return redirect(url_for('admin_index'))
+
+    return render_template('admin/change_password.html')
+
+
+@app.route('/change-pin', methods=['GET', 'POST'])
+def change_pin():
+    """The same, for the PIN the till signs in with."""
+    user_id = session.get('pending_user_id')
+
+    if not user_id:
+        return redirect(url_for('pos_login'))
+
+    user = User.query.get(user_id)
+
+    if not user:
+        session.pop('pending_user_id', None)
+        return redirect(url_for('pos_login'))
+
+    if request.method == 'POST':
+        data = request.get_json() if request.is_json else request.form
+        new = str(data.get('new_pin', '')).strip()
+        confirm = str(data.get('confirm_pin', '')).strip()
+
+        problem = None
+
+        if new != confirm:
+            problem = 'Those two PINs are not the same.'
+        elif not new.isdigit() or len(new) != PIN_LENGTH:
+            problem = f'A PIN is {PIN_LENGTH} digits.'
+        elif user.check_pin(new):
+            problem = 'That is the PIN you signed in with. Choose a different one.'
+        elif len(set(new)) == 1 or new in ('1234', '4321', '0123'):
+            problem = 'That PIN is too easy to guess.'
+        else:
+            # PINs identify the user on their own here, so two people cannot
+            # share one - the till would sign in whoever it matched first.
+            taken = [u for u in User.query.filter_by(is_active=True).all()
+                     if u.id != user.id and u.pin_hash and u.check_pin(new)]
+            if taken:
+                problem = 'Somebody else already uses that PIN.'
+
+        if problem:
+            if request.is_json:
+                return jsonify({'success': False, 'error': problem}), 400
+            return render_template('pos/change_pin.html', error=problem)
+
+        user.pin_hash = generate_password_hash(new)
+        user.must_change_pin = False
+        db.session.commit()
+
+        session.pop('pending_user_id', None)
+        session['pos_user_id'] = user.id
+        session['pos_user_name'] = user.full_name
+        session['pos_user_role'] = user.role.value if user.role else 'CASHIER'
+
+        if request.is_json:
+            return jsonify({'success': True, 'redirect': url_for('pos_index')})
+        return redirect(url_for('pos_index'))
+
+    return render_template('pos/change_pin.html')
+
 
 @app.route('/admin/logout')
 def admin_logout():
@@ -1078,6 +1238,83 @@ def api_hardware_info():
 # RUN
 # ============================================================================
 
+def ensure_columns():
+    """
+    Add the columns this version needs to a database made by an older one.
+
+    Existing accounts are marked as needing a change, because a database that
+    predates this code was seeded with the published starting passwords.
+    """
+    from sqlalchemy import inspect, text
+
+    inspector = inspect(db.engine)
+
+    if 'users' not in inspector.get_table_names():
+        return
+
+    existing = {c['name'] for c in inspector.get_columns('users')}
+
+    additions = {
+        'must_change_password': 'BOOLEAN NOT NULL DEFAULT TRUE',
+        'must_change_pin':      'BOOLEAN NOT NULL DEFAULT TRUE',
+        'is_break_glass':       'BOOLEAN NOT NULL DEFAULT FALSE',
+    }
+
+    with db.engine.begin() as conn:
+        for name, spec in additions.items():
+            if name not in existing:
+                conn.execute(text(f'ALTER TABLE users ADD COLUMN {name} {spec}'))
+                print(f'  added users.{name}')
+
+
+def ensure_break_glass():
+    """
+    The account that exists so somebody can always get in.
+
+    Its password comes from SCOUTPOS_BREAKGLASS_PASSWORD, set deliberately at
+    deploy time and kept in a password manager - not here, and not in the
+    database in any readable form. It is the one account never asked to change
+    its password, because nobody chose it by accident.
+
+    Unset means no such account is created. It is never given a default, which
+    would defeat the entire point of the rest of this file.
+    """
+    password = os.environ.get('SCOUTPOS_BREAKGLASS_PASSWORD')
+    username = os.environ.get('SCOUTPOS_BREAKGLASS_USERNAME', 'breakglass')
+
+    user = User.query.filter_by(username=username).first()
+
+    if not password:
+        if user:
+            print(f'NOTE: the {username} account exists but '
+                  'SCOUTPOS_BREAKGLASS_PASSWORD is not set, so it was left alone.')
+        return
+
+    if len(password) < MIN_PASSWORD_LENGTH:
+        print(f'WARNING: SCOUTPOS_BREAKGLASS_PASSWORD is shorter than '
+              f'{MIN_PASSWORD_LENGTH} characters. Not creating the account.')
+        return
+
+    if not user:
+        user = User(username=username, first_name='Break', last_name='Glass',
+                    role=UserRole.ADMIN, is_active=True)
+        db.session.add(user)
+        print(f'  created the {username} account')
+
+    # Re-applied on every start, so changing the variable changes the password.
+    # That is how it gets rotated: set the new one and restart.
+    user.password_hash = generate_password_hash(password)
+    user.must_change_password = False
+    user.is_break_glass = True
+    user.is_active = True
+
+    # No PIN. This account is for the admin side, not the till.
+    user.pin_hash = None
+    user.must_change_pin = False
+
+    db.session.commit()
+
+
 if __name__ == '__main__':
     print("=" * 50)
     print("Scout & Guide Shop POS")
@@ -1089,4 +1326,8 @@ if __name__ == '__main__':
     print("Run set_passwords.py to set their passwords and PINs.")
     print("=" * 50)
     
+    with app.app_context():
+        ensure_columns()
+        ensure_break_glass()
+
     app.run(debug=True, host='0.0.0.0', port=5000)

@@ -24,7 +24,14 @@ CREATE TABLE users (
     role ENUM('CASHIER', 'SUPERVISOR', 'ADMIN') NOT NULL DEFAULT 'CASHIER',
     is_active BOOLEAN DEFAULT TRUE,
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-    last_login DATETIME
+    last_login DATETIME,
+    -- A new account can sign in and do one thing: choose its own credentials.
+    -- This is what stops a starting password still working months later.
+    must_change_password BOOLEAN NOT NULL DEFAULT TRUE,
+    must_change_pin BOOLEAN NOT NULL DEFAULT TRUE,
+    -- The emergency account. Its password is set from the environment, so it
+    -- is never asked to change one nobody chose by accident.
+    is_break_glass BOOLEAN NOT NULL DEFAULT FALSE
 );
 
 CREATE TABLE categories (
